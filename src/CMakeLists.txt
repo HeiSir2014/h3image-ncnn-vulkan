@@ -14,8 +14,7 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE release CACHE STRING "Choose the type of build" FORCE)
 endif()
 
-add_executable(h3image-ncnn-vulkan
-    main.cpp
+set(H3IMAGE_CORE_SOURCES
     models.cpp
     runtime.cpp
     allocation_layout.cpp
@@ -33,11 +32,22 @@ add_executable(h3image-ncnn-vulkan
     vae.cpp
     vae_encoder.cpp
     transformer.cpp
+    quant_gemm.cpp
     prefix_cache.cpp
     kv_cache.cpp
     scheduler.cpp
     pipeline.cpp
     edit_input.cpp
+)
+
+add_executable(h3image-ncnn-vulkan
+    main.cpp
+    ${H3IMAGE_CORE_SOURCES}
+)
+
+add_library(h3image_c SHARED
+    c_api.cpp
+    ${H3IMAGE_CORE_SOURCES}
 )
 
 option(NCNN_DISABLE_RTTI "Build without C++ RTTI" ON)
@@ -49,22 +59,35 @@ find_package(Threads REQUIRED)
 if(MSVC)
     if(NCNN_DISABLE_RTTI)
         target_compile_options(h3image-ncnn-vulkan PRIVATE /GR-)
+        target_compile_options(h3image_c PRIVATE /GR-)
     endif()
     if(NCNN_DISABLE_EXCEPTION)
         target_compile_options(h3image-ncnn-vulkan PRIVATE /EHs-c-)
         target_compile_definitions(h3image-ncnn-vulkan PRIVATE _HAS_EXCEPTIONS=0)
+        target_compile_options(h3image_c PRIVATE /EHs-c-)
+        target_compile_definitions(h3image_c PRIVATE _HAS_EXCEPTIONS=0)
     endif()
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     if(NCNN_DISABLE_RTTI)
         target_compile_options(h3image-ncnn-vulkan PRIVATE -fno-rtti)
+        target_compile_options(h3image_c PRIVATE -fno-rtti)
     endif()
     if(NCNN_DISABLE_EXCEPTION)
         target_compile_options(h3image-ncnn-vulkan PRIVATE -fno-exceptions)
+        target_compile_options(h3image_c PRIVATE -fno-exceptions)
     endif()
 endif()
 
 set(H3IMAGE_LINK_LIBRARIES ncnn ${DEPS_CODEC_LIBRARIES} Threads::Threads)
 target_link_libraries(h3image-ncnn-vulkan PRIVATE ${H3IMAGE_LINK_LIBRARIES})
+target_include_directories(h3image_c PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/${CMAKE_INSTALL_INCLUDEDIR}")
+target_link_directories(h3image_c PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/deps-install/${CMAKE_INSTALL_LIBDIR}")
+foreach(_codec_dep deps-zlib-ng deps-libjpeg-turbo deps-libpng deps-libwebp)
+    if(TARGET ${_codec_dep})
+        add_dependencies(h3image_c ${_codec_dep})
+    endif()
+endforeach()
+target_link_libraries(h3image_c PRIVATE ${H3IMAGE_LINK_LIBRARIES})
 
 # Bind cache artifacts to the implementation, compiler options and actual ncnn kernels.
 file(GLOB H3_OWN_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/*.h")
@@ -97,8 +120,11 @@ string(SHA256 H3_CONDITION_BUILD_ID "${h3_condition_fingerprint}")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${H3_OWN_SOURCES} ${H3_KERNEL_SOURCES})
 if(WIN32)
     target_compile_definitions(h3image-ncnn-vulkan PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_definitions(h3image_c PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN H3IMAGE_C_API_EXPORTS)
 endif()
 target_compile_definitions(h3image-ncnn-vulkan PRIVATE
+    H3_CACHE_BUILD_ID="${H3_CACHE_BUILD_ID}" H3_CONDITION_BUILD_ID="${H3_CONDITION_BUILD_ID}")
+target_compile_definitions(h3image_c PRIVATE
     H3_CACHE_BUILD_ID="${H3_CACHE_BUILD_ID}" H3_CONDITION_BUILD_ID="${H3_CONDITION_BUILD_ID}")
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -106,10 +132,11 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 if(WIN32)
     target_link_libraries(h3image-ncnn-vulkan PRIVATE psapi)
+    target_link_libraries(h3image_c PRIVATE psapi)
 endif()
 if(MSVC)
     target_sources(h3image-ncnn-vulkan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/app.manifest)
-    set_property(TARGET h3image-ncnn-vulkan APPEND PROPERTY LINK_OPTIONS "/MANIFEST:EMBED")
+    set_property(TARGET h3image-ncnn-vulkan APPEND PROPERTY LINK_OPTIONS "/MANIFEST:EMBED" "/STACK:16777216")
 endif()
 
 install(TARGETS h3image-ncnn-vulkan RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

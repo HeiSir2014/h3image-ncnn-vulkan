@@ -2,6 +2,7 @@
 #include "models.h"
 #include "filesystem_utils.h"
 #include "modulation_builder.h"
+#include "quant_gemm.h"
 #include <filesystem>
 #include <gpu.h>
 #include <iostream>
@@ -347,6 +348,7 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
         memory_guard_->set_budget(
             budgets_.ram, plan.host_weight_loading_peak - std::min(plan.host_weight_loading_peak, plan.host_weights));
         auto net = std::make_unique<ncnn::Net>();
+        qwenimage::register_quant_gemm_layer(*net);
         net->opt.num_threads = options_.threads;
         net->opt.use_local_pool_allocator = false;
         net->opt.use_fp16_packed = false;
@@ -354,6 +356,7 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
         net->opt.use_fp16_arithmetic = false;
         net->opt.use_bf16_packed = bf16(component);
         net->opt.use_bf16_storage = bf16(component);
+        net->opt.use_cooperative_matrix = false;
         net->opt.use_mapped_model_loading = true;
         const std::string prefix = model_prefix(component);
         std::cerr << "stage budget " << component_name(component) << ": RAM " << budgets_.ram / MiB << " MiB, VRAM "
