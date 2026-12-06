@@ -356,7 +356,7 @@ ncnn::Net* H3ModelSet::prepare(std::string& error, Component component)
         net->opt.use_fp16_arithmetic = false;
         net->opt.use_bf16_packed = bf16(component);
         net->opt.use_bf16_storage = bf16(component);
-        net->opt.use_cooperative_matrix = false;
+        net->opt.use_cooperative_matrix = bf16(component);
         net->opt.use_mapped_model_loading = true;
         const std::string prefix = model_prefix(component);
         std::cerr << "stage budget " << component_name(component) << ": RAM " << budgets_.ram / MiB << " MiB, VRAM "

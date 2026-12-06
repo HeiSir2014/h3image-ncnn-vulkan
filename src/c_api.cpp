@@ -177,12 +177,19 @@ QI_API qi_engine_t* qi_engine_create(const qi_engine_config_t* config, char* err
     }
 
     engine->model_dir = config->model_dir;
-    engine->runtime_cfg.gpu = config->gpu_id;
+    engine->runtime_cfg.gpu = (config->gpu_id == 233) ? 0 : config->gpu_id;
     engine->runtime_cfg.threads = config->num_threads > 0 ? config->num_threads : 4;
     engine->runtime_cfg.steps = 6;
     engine->runtime_cfg.fixed_modulations = true;
     engine->runtime_cfg.prefix_cache = true;
-    engine->runtime_cfg.rough_mode = 0;
+    int rough_mode = 2;
+    if (const char* env_rm = std::getenv("H3IMAGE_ROUGH_MODE"))
+    {
+        const int parsed = std::atoi(env_rm);
+        if (parsed >= 0 && parsed <= 3)
+            rough_mode = parsed;
+    }
+    engine->runtime_cfg.rough_mode = rough_mode;
 
     std::string gpu_err;
     engine->gpu_instance = std::make_unique<h3image::GpuInstance>(gpu_err, engine->runtime_cfg.gpu >= 0);
@@ -361,6 +368,26 @@ QI_API int32_t qi_engine_generate(
         ok = engine->pipeline->generate(req, &timings);
     });
 
+    if (!ok && engine->runtime_cfg.rough_mode > 0)
+    {
+        emit_log(QI_LOG_WARN, "h3image", "rough_mode=" + std::to_string(engine->runtime_cfg.rough_mode) + " exceeded live tensor capacity; retrying with rough_mode=0 (CoopMat SDPA still active)");
+        h3image::RuntimeConfig fallback_cfg = engine->runtime_cfg;
+        fallback_cfg.rough_mode = 0;
+        engine->pipeline = std::make_unique<h3image::H3ImagePipeline>();
+        std::string reload_err;
+        bool reloaded = false;
+        run_with_large_stack([&]() {
+            reloaded = engine->pipeline->load(engine->model_dir, fallback_cfg, &reload_err);
+        });
+        if (reloaded)
+        {
+            engine->runtime_cfg = fallback_cfg;
+            run_with_large_stack([&]() {
+                ok = engine->pipeline->generate(req, &timings);
+            });
+        }
+    }
+
     if (!ok)
     {
         cleanup_workdir();
@@ -371,6 +398,23 @@ QI_API int32_t qi_engine_generate(
 
     if (progress_cb)
         progress_cb(engine->runtime_cfg.steps, engine->runtime_cfg.steps, user_data);
+
+    char timing_buf[256];
+    std::snprintf(
+        timing_buf,
+        sizeof(timing_buf),
+        "done size=%dx%d refs=%d rough=%d te=%.1fs vae_enc=%.1fs dit=%.1fs vae_dec=%.1fs total=%.1fs",
+        req.width,
+        req.height,
+        static_cast<int>(req.reference_images.size()),
+        engine->runtime_cfg.rough_mode,
+        timings.text_encoder_ms / 1000.0,
+        timings.vae_encoder_ms / 1000.0,
+        timings.transformer_ms / 1000.0,
+        timings.vae_decoder_ms / 1000.0,
+        timings.total_ms / 1000.0
+    );
+    emit_log(QI_LOG_INFO, "h3image", timing_buf);
 
     auto* items = static_cast<qi_image_item_t*>(std::calloc(static_cast<size_t>(req.batch), sizeof(qi_image_item_t)));
     if (!items)
