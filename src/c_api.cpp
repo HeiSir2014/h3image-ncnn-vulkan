@@ -327,6 +327,24 @@ QI_API int32_t qi_engine_generate(
     req.height_set = request->height > 0;
     req.batch = request->batch > 0 ? request->batch : 1;
     req.seed = request->seed;
+    if (const char* env_scale = std::getenv("H3IMAGE_DRAFT_SCALE"))
+    {
+        char* end = nullptr;
+        const float v = std::strtof(env_scale, &end);
+        if (end && end != env_scale && v > 0.f && v < 1.f)
+            req.draft_scale = v;
+    }
+    if (const char* env_steps = std::getenv("H3IMAGE_DRAFT_STEPS"))
+    {
+        const int v = std::atoi(env_steps);
+        if (v > 0)
+            req.draft_steps = v;
+    }
+    if (const char* env_up = std::getenv("H3IMAGE_LATENT_UPSCALER"))
+    {
+        if (env_up[0])
+            req.latent_upscaler = env_up;
+    }
 
     const std::string ext = sanitize_ext(request->output_format);
     req.output_image = (work_dir / ("out" + ext)).string();

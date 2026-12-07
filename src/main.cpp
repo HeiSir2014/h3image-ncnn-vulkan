@@ -37,6 +37,9 @@ static void print_usage()
     fprintf(stdout, "  --cache-size MiB     disk cache limit (default=512, 0=disabled)\n");
     fprintf(stdout, "  -b batch-size        batched generation (default=1)\n");
     fprintf(stdout, "  -l steps             denoise steps (default=6; other counts experimental)\n");
+    fprintf(stdout, "  --draft-scale ratio  two-stage coarse-to-fine draft scale (e.g. 0.6; 0=disabled)\n");
+    fprintf(stdout, "  --draft-steps count  draft steps at low resolution before full-res refine (0=auto)\n");
+    fprintf(stdout, "  --latent-upscaler d  H3 3D latent upscaler dir (upscaler_in/out.ncnn) for stage 1->2\n");
     fprintf(stdout, "  -n negative-prompt   unsupported by the guidance-distilled H3 checkpoint\n");
     fprintf(stdout, "  -w guidance-scale    H3 has baked-in guidance (must be 1)\n");
 }
@@ -146,6 +149,50 @@ static int run_main(std::string& error, int argc, char** argv)
                     config.ram_budget = amount;
                 else
                     config.vram_budget = amount;
+                continue;
+            }
+            if (arg == "--draft-scale" || arg.find("--draft-scale=") == 0)
+            {
+                const auto equal = arg.find('=');
+                if (equal == std::string::npos && i + 1 >= argc)
+                {
+                    error = "missing value for --draft-scale";
+                    return 1;
+                }
+                const std::string value = equal == std::string::npos ? argv[++i] : arg.substr(equal + 1);
+                char* end = nullptr;
+                const float ratio = std::strtof(value.c_str(), &end);
+                if (!end || end == value.c_str() || *end || !std::isfinite(ratio) || ratio < 0.f || ratio >= 1.f)
+                {
+                    error = "--draft-scale must be a number in [0, 1)";
+                    return 1;
+                }
+                request.draft_scale = ratio;
+                continue;
+            }
+            if (arg == "--draft-steps" || arg.find("--draft-steps=") == 0)
+            {
+                const auto equal = arg.find('=');
+                if (equal == std::string::npos && i + 1 >= argc)
+                {
+                    error = "missing value for --draft-steps";
+                    return 1;
+                }
+                const std::string value = equal == std::string::npos ? argv[++i] : arg.substr(equal + 1);
+                request.draft_steps = static_cast<int>(parse_integer(error, value, 0, 255));
+                if (!error.empty())
+                    return 1;
+                continue;
+            }
+            if (arg == "--latent-upscaler" || arg.find("--latent-upscaler=") == 0)
+            {
+                const auto equal = arg.find('=');
+                if (equal == std::string::npos && i + 1 >= argc)
+                {
+                    error = "missing value for --latent-upscaler";
+                    return 1;
+                }
+                request.latent_upscaler = equal == std::string::npos ? argv[++i] : arg.substr(equal + 1);
                 continue;
             }
             if (arg.size() < 2 || arg[0] != '-' || arg[1] == '-')

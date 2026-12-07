@@ -22,6 +22,11 @@ struct GenerateRequest
     int reference_min_short_edge = 1024;
     int reference_max_short_edge = 2048;
     int vision_short_edge = 1024;
+    // Two-stage coarse-to-fine sampling (0 = disabled, single-stage full resolution).
+    float draft_scale = 0.f;
+    int draft_steps = 0;
+    // Optional converted H3 3D latent upscaler directory (used for stage 1->2 transition).
+    std::string latent_upscaler;
 };
 struct GenerateTimings
 {

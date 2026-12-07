@@ -8,6 +8,7 @@
 #include "h3_config.h"
 #include "image_io.h"
 #include "latent_storage.h"
+#include "latent_upscaler.h"
 #include "runtime.h"
 #include "scheduler.h"
 #include "text_encoder.h"
@@ -262,6 +263,58 @@ ncnn::Mat unpack_generated_latents(std::string& error, const ncnn::Mat& packed, 
                     }
         }
     return latent;
+}
+
+ncnn::Mat unpack_normalized_latents(const ncnn::Mat& packed, int packed_offset, int height, int width)
+{
+    ncnn::Mat latent(width, height, kLatentChannels);
+    for (int y = 0; y < height / 2; y++)
+        for (int x = 0; x < width / 2; x++)
+        {
+            const float* row = packed.row(packed_offset + y * (width / 2) + x);
+            for (int c = 0; c < kLatentChannels; c++)
+                for (int py = 0; py < 2; py++)
+                    for (int px = 0; px < 2; px++)
+                        latent.channel(c).row(y * 2 + py)[x * 2 + px] = row[c * 4 + py * 2 + px];
+        }
+    return latent;
+}
+
+ncnn::Mat resize_image_latent(const ncnn::Mat& src, int dst_w, int dst_h)
+{
+    if (src.empty() || (src.w == dst_w && src.h == dst_h))
+        return src.clone();
+    ncnn::Mat dst(dst_w, dst_h, src.c);
+    if (dst.empty())
+        return {};
+    const float scale_x = (float)src.w / (float)dst_w;
+    const float scale_y = (float)src.h / (float)dst_h;
+    for (int c = 0; c < src.c; c++)
+    {
+        const float* sp = src.channel(c);
+        float* dp = dst.channel(c);
+        for (int y = 0; y < dst_h; y++)
+        {
+            const float sy = std::clamp((y + 0.5f) * scale_y - 0.5f, 0.f, (float)(src.h - 1));
+            const int y0 = (int)std::floor(sy);
+            const int y1 = std::min(y0 + 1, src.h - 1);
+            const float wy = sy - (float)y0;
+            const float* row0 = sp + (size_t)y0 * src.w;
+            const float* row1 = sp + (size_t)y1 * src.w;
+            float* drow = dp + (size_t)y * dst_w;
+            for (int x = 0; x < dst_w; x++)
+            {
+                const float sx = std::clamp((x + 0.5f) * scale_x - 0.5f, 0.f, (float)(src.w - 1));
+                const int x0 = (int)std::floor(sx);
+                const int x1 = std::min(x0 + 1, src.w - 1);
+                const float wx = sx - (float)x0;
+                const float v0 = row0[x0] + wx * (row0[x1] - row0[x0]);
+                const float v1 = row1[x0] + wx * (row1[x1] - row1[x0]);
+                drow[x] = v0 + wy * (v1 - v0);
+            }
+        }
+    }
+    return dst;
 }
 
 ncnn::Mat decoded_rgb(std::string& error, ncnn::Mat& pixels)
@@ -672,26 +725,227 @@ static void run_image_pipeline(
         std::cerr << "PDD sampler: persistent FP32 device sample\n";
     }
 #endif
+    int draft_w = canvas_width, draft_h = canvas_height;
+    int draft_steps = 0;
+    if (request.draft_scale > 0.f && request.draft_scale < 1.f && scheduler.step_count() >= 2)
+    {
+        draft_w = std::max(256, (int)std::lround(canvas_width * request.draft_scale / 32.f) * 32);
+        draft_h = std::max(256, (int)std::lround(canvas_height * request.draft_scale / 32.f) * 32);
+        if (draft_w < canvas_width || draft_h < canvas_height)
+        {
+            draft_steps = request.draft_steps > 0
+                ? std::min(request.draft_steps, scheduler.step_count() - 1)
+                : std::max(1, scheduler.step_count() - 2);
+        }
+    }
+    const bool two_stage = draft_steps > 0;
+    const int draft_latent_w = draft_w / kLatentScale;
+    const int draft_latent_h = draft_h / kLatentScale;
+    const int draft_grid_w = draft_latent_w / kTransformerPatch;
+    const int draft_grid_h = draft_latent_h / kTransformerPatch;
+    const int draft_target_rows = draft_grid_w * draft_grid_h;
+    const int draft_image_rows = reference_rows + draft_target_rows;
+
+    TransformerInput draft_input;
+    if (two_stage)
+    {
+        const int draft_seq = text_count + draft_image_rows;
+        ncnn::Mat d_pos(3, draft_seq), d_tags(draft_seq), d_tidx(draft_seq);
+        d_pos.fill(0.f);
+        d_tags.fill(0.f);
+        d_tidx.fill(0.f);
+        for (int i = 0; i < text_count; i++)
+        {
+            d_pos.row(i)[0] = (float)i;
+            d_tags[i] = text_token_tags[i];
+        }
+        int cursor = 0;
+        int ref_num = 0;
+        for (const auto& reference : references)
+        {
+            const int gh = reference.normalized_latent.h / kTransformerPatch;
+            const int gw = reference.normalized_latent.w / kTransformerPatch;
+            const double step_sz = 32.0 / std::sqrt((double)gh * gw);
+            const auto ys = frame_axis(gh, step_sz);
+            const auto xs = frame_axis(gw, step_sz);
+            for (int y = 0; y < gh; y++)
+                for (int x = 0; x < gw; x++)
+                {
+                    const int row = text_count + cursor++;
+                    d_pos.row(row)[0] = (float)(text_count + ref_num);
+                    d_pos.row(row)[1] = ys[y];
+                    d_pos.row(row)[2] = xs[x];
+                }
+            ref_num++;
+        }
+        const double d_step = 32.0 / std::sqrt((double)draft_grid_h * draft_grid_w);
+        const auto d_ys = frame_axis(draft_grid_h, d_step);
+        const auto d_xs = frame_axis(draft_grid_w, d_step);
+        for (int y = 0; y < (int)d_ys.size(); y++)
+            for (int x = 0; x < (int)d_xs.size(); x++)
+            {
+                const int row = text_count + cursor++;
+                d_pos.row(row)[0] = (float)(text_count + ref_num);
+                d_pos.row(row)[1] = d_ys[y];
+                d_pos.row(row)[2] = d_xs[x];
+            }
+        ncnn::Mat d_img_idx(draft_image_rows);
+        for (int i = 0; i < draft_image_rows; i++)
+            d_img_idx[i] = (float)(text_count + i);
+        draft_input.text = prompt_features;
+        draft_input.timesteps = timesteps.clone();
+        draft_input.timestep_indices = d_tidx;
+        draft_input.token_tags = d_tags;
+        draft_input.positions = d_pos;
+        draft_input.image_indices = d_img_idx;
+        draft_input.text_indices = text_indices;
+    }
+
     for (int batch_index = 0; batch_index < request.batch; batch_index++)
     {
         ncnn::Mat packed_images(kPackedWidth, image_rows);
-        ncnn::Mat target_noise = random_latent_noise(target_latent_w, target_latent_h, rng);
-
+        std::vector<ncnn::Mat> noised_refs;
+        noised_refs.reserve(references.size());
         int reference_offset = 0;
         for (const auto& reference : references)
         {
             ncnn::Mat noised = noise_reference(reference.normalized_latent, rng);
-
             const int rows = (noised.h / 2) * (noised.w / 2);
             copy_packed_latents(error, noised, packed_images, reference_offset);
             if (!error.empty())
                 return;
-
+            noised_refs.push_back(std::move(noised));
             reference_offset += rows;
         }
-        copy_packed_latents(error, target_noise, packed_images, reference_rows);
-        if (!error.empty())
-            return;
+
+        int start_step = 0;
+        if (two_stage)
+        {
+            ncnn::Mat draft_packed(kPackedWidth, draft_image_rows);
+            int d_ref_off = 0;
+            for (const auto& noised : noised_refs)
+            {
+                const int rows = (noised.h / 2) * (noised.w / 2);
+                copy_packed_latents(error, noised, draft_packed, d_ref_off);
+                if (!error.empty())
+                    return;
+                d_ref_off += rows;
+            }
+            ncnn::Mat draft_noise = random_latent_noise(draft_latent_w, draft_latent_h, rng);
+            copy_packed_latents(error, draft_noise, draft_packed, reference_rows);
+            if (!error.empty())
+                return;
+            draft_input.images = draft_packed;
+
+            std::cerr << "coarse-to-fine stage 1 (draft " << draft_w << "x" << draft_h
+                      << ", steps 1.." << draft_steps << "/" << scheduler.step_count() << ")\n";
+            ncnn::Mat draft_x0_packed(kPackedWidth, draft_target_rows);
+            for (int step = 0; step < draft_steps; step++)
+            {
+                const float time = scheduler.timestep(error, step);
+                if (!error.empty())
+                    return;
+                draft_input.timesteps[0] = time;
+                if (!references.empty())
+                {
+                    draft_input.timesteps[1] = kReferenceNoiseAug;
+                    for (int i = 0; i < text_count; i++)
+                        draft_input.timestep_indices[i] = 0.f;
+                    for (int i = 0; i < reference_rows; i++)
+                        draft_input.timestep_indices[text_count + i] = 1.f;
+                    for (int i = reference_rows; i < draft_image_rows; i++)
+                        draft_input.timestep_indices[text_count + i] = 0.f;
+                }
+                const auto dit_begin = Clock::now();
+                ncnn::Mat velocity = transformer.forward(error, draft_input, step);
+                if (!error.empty())
+                    return;
+                if (velocity.dims != 2 || velocity.w != kPackedWidth || velocity.h != draft_image_rows)
+                {
+                    error = "DiT returned an unexpected draft velocity shape";
+                    return;
+                }
+                if (step + 1 == draft_steps)
+                {
+                    const float sigma = scheduler.raw_sigma(error, step);
+                    if (!error.empty())
+                        return;
+                    for (int r = 0; r < draft_target_rows; r++)
+                    {
+                        const float* xrow = draft_input.images.row(reference_rows + r);
+                        const float* vrow = velocity.row(reference_rows + r);
+                        float* outrow = draft_x0_packed.row(r);
+                        for (int col = 0; col < kPackedWidth; col++)
+                            outrow[col] = xrow[col] + sigma * vrow[col];
+                    }
+                }
+                else
+                {
+                    scheduler.step(error, step, velocity, reference_rows, draft_input.images);
+                    if (!error.empty())
+                        return;
+                }
+                timings.transformer_ms += elapsed_ms(dit_begin);
+                std::cerr << "step " << (step + 1) << "/" << scheduler.step_count() << " [draft " << draft_w << "x" << draft_h << "] done\n";
+            }
+
+            ncnn::Mat draft_x0 = unpack_normalized_latents(draft_x0_packed, 0, draft_latent_h, draft_latent_w);
+            draft_x0_packed.release();
+            const auto up_begin = Clock::now();
+            ncnn::Mat full_x0;
+            if (!request.latent_upscaler.empty())
+            {
+#if NCNN_VULKAN
+                const ncnn::VulkanDevice* vkdev = models.options().gpu >= 0 ? ncnn::get_gpu_device(models.options().gpu) : nullptr;
+#else
+                const ncnn::VulkanDevice* vkdev = nullptr;
+#endif
+                full_x0 = upscale_image_latent_3d(error, vkdev, request.latent_upscaler, draft_x0, target_latent_w, target_latent_h);
+                if (!error.empty())
+                    return;
+            }
+            else
+            {
+                full_x0 = resize_image_latent(draft_x0, target_latent_w, target_latent_h);
+            }
+            timings.transformer_ms += elapsed_ms(up_begin);
+            draft_x0.release();
+            if (full_x0.empty())
+            {
+                error = "cannot upsample draft image latent";
+                return;
+            }
+
+            const float sigma_next = scheduler.raw_sigma(error, draft_steps);
+            if (!error.empty())
+                return;
+            ncnn::Mat eps = random_latent_noise(target_latent_w, target_latent_h, rng);
+            const float keep = 1.f - sigma_next;
+            const size_t plane = (size_t)target_latent_w * target_latent_h;
+            for (int c = 0; c < kLatentChannels; c++)
+            {
+                float* ch = full_x0.channel(c);
+                const float* nch = eps.channel(c);
+                for (size_t k = 0; k < plane; k++)
+                    ch[k] = keep * ch[k] + sigma_next * nch[k];
+            }
+            copy_packed_latents(error, full_x0, packed_images, reference_rows);
+            if (!error.empty())
+                return;
+            transformer.clear_cache();
+            transformer.prepare(prompt_features, timesteps.w);
+            start_step = draft_steps;
+            std::cerr << "coarse-to-fine stage 2 (refine " << canvas_width << "x" << canvas_height
+                      << ", steps " << (draft_steps + 1) << ".." << scheduler.step_count()
+                      << "/" << scheduler.step_count() << ", sigma=" << sigma_next << ")\n";
+        }
+        else
+        {
+            ncnn::Mat target_noise = random_latent_noise(target_latent_w, target_latent_h, rng);
+            copy_packed_latents(error, target_noise, packed_images, reference_rows);
+            if (!error.empty())
+                return;
+        }
 
         transformer_input.images = packed_images;
 #if NCNN_VULKAN
@@ -703,7 +957,7 @@ static void run_image_pipeline(
                 return;
         }
 #endif
-        for (int step = 0; step < scheduler.step_count(); step++)
+        for (int step = start_step; step < scheduler.step_count(); step++)
         {
             const float time = scheduler.timestep(error, step);
             if (!error.empty())

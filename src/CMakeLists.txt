@@ -36,6 +36,7 @@ set(H3IMAGE_CORE_SOURCES
     prefix_cache.cpp
     kv_cache.cpp
     scheduler.cpp
+    latent_upscaler.cpp
     pipeline.cpp
     edit_input.cpp
 )
