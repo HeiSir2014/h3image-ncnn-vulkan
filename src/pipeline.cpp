@@ -20,6 +20,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -263,6 +264,103 @@ ncnn::Mat unpack_generated_latents(std::string& error, const ncnn::Mat& packed, 
                     }
         }
     return latent;
+}
+
+constexpr float kH3ImgLatentRgb[24][3] = {
+    { -0.018555f,  0.024344f, -0.017536f },
+    {  0.150164f,  0.137244f,  0.129221f },
+    {  0.027367f, -0.050369f, -0.208606f },
+    { -0.000793f, -0.164622f, -0.323161f },
+    { -0.048556f,  0.013970f, -0.074286f },
+    {  0.011740f,  0.014172f, -0.006906f },
+    {  0.061517f,  0.061212f,  0.110025f },
+    {  0.035321f,  0.086879f,  0.110059f },
+    { -0.017426f,  0.002997f,  0.035356f },
+    {  0.531539f,  0.548819f,  0.624404f },
+    { -0.024968f, -0.040234f, -0.034302f },
+    { -0.032549f, -0.029096f, -0.017221f },
+    {  0.022609f,  0.020286f,  0.050661f },
+    { -0.084001f, -0.038131f, -0.020805f },
+    { -0.018830f,  0.010412f,  0.061120f },
+    {  0.020777f,  0.011196f, -0.030994f },
+    { -0.008390f, -0.012201f, -0.025687f },
+    { -0.013281f, -0.002924f,  0.006331f },
+    {  0.000260f,  0.001833f, -0.011038f },
+    {  0.105471f,  0.100482f,  0.132106f },
+    {  0.016529f,  0.015213f,  0.009999f },
+    { -0.014015f, -0.017438f, -0.019134f },
+    { -0.033787f, -0.009984f, -0.019725f },
+    {  0.004224f,  0.017284f,  0.027196f },
+};
+constexpr float kH3ImgLatentRgbBias[3] = { 0.057426f, -0.022078f, -0.071449f };
+
+void write_image_preview(const std::string& dir, int step_idx, int total_steps, const ncnn::Mat& packed,
+    int packed_offset, int latent_h, int latent_w)
+{
+    if (dir.empty() || latent_h <= 0 || latent_w <= 0)
+        return;
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const int w_tok = latent_w / 2;
+    std::vector<float> low(size_t(latent_w) * latent_h * 3);
+    for (int y = 0; y < latent_h; y++)
+        for (int x = 0; x < latent_w; x++)
+        {
+            const float* row = packed.row(packed_offset + (y / 2) * w_tok + (x / 2));
+            const int sub = (y & 1) * 2 + (x & 1);
+            float r = kH3ImgLatentRgbBias[0], g = kH3ImgLatentRgbBias[1], b = kH3ImgLatentRgbBias[2];
+            for (int c = 0; c < kLatentChannels; c++)
+            {
+                const float v = row[c * 4 + sub];
+                r += v * kH3ImgLatentRgb[c][0];
+                g += v * kH3ImgLatentRgb[c][1];
+                b += v * kH3ImgLatentRgb[c][2];
+            }
+            float* dst = &low[(size_t(y) * latent_w + x) * 3];
+            dst[0] = std::clamp(r * 0.5f + 0.5f, 0.f, 1.f);
+            dst[1] = std::clamp(g * 0.5f + 0.5f, 0.f, 1.f);
+            dst[2] = std::clamp(b * 0.5f + 0.5f, 0.f, 1.f);
+        }
+    constexpr int kScale = 4;
+    const int out_w = latent_w * kScale, out_h = latent_h * kScale;
+    ncnn::Mat img(out_w, out_h, (size_t)3, 3);
+    for (int dy = 0; dy < out_h; dy++)
+    {
+        const float sy = std::clamp((dy + 0.5f) / kScale - 0.5f, 0.f, float(latent_h - 1));
+        const int y0 = int(std::floor(sy)), y1 = std::min(y0 + 1, latent_h - 1);
+        const float wy = sy - y0;
+        unsigned char* drow = img.row<unsigned char>(dy);
+        for (int dx = 0; dx < out_w; dx++)
+        {
+            const float sx = std::clamp((dx + 0.5f) / kScale - 0.5f, 0.f, float(latent_w - 1));
+            const int x0 = int(std::floor(sx)), x1 = std::min(x0 + 1, latent_w - 1);
+            const float wx = sx - x0;
+            const float* c00 = &low[(size_t(y0) * latent_w + x0) * 3];
+            const float* c10 = &low[(size_t(y0) * latent_w + x1) * 3];
+            const float* c01 = &low[(size_t(y1) * latent_w + x0) * 3];
+            const float* c11 = &low[(size_t(y1) * latent_w + x1) * 3];
+            for (int ch = 0; ch < 3; ch++)
+            {
+                const float top = c00[ch] + wx * (c10[ch] - c00[ch]);
+                const float bot = c01[ch] + wx * (c11[ch] - c01[ch]);
+                drow[dx * 3 + ch] = static_cast<unsigned char>(std::lround(std::clamp(top + wy * (bot - top), 0.f, 1.f) * 255.f));
+            }
+        }
+    }
+    char fname[64];
+    std::snprintf(fname, sizeof(fname), "step_%02d.png", step_idx);
+    const auto step_p = std::filesystem::path(dir) / fname;
+    const auto tmp_p = std::filesystem::path(dir) / "latest.tmp.png";
+    const auto latest_p = std::filesystem::path(dir) / "latest.png";
+    std::string png_err;
+    save_rgb_image(png_err, step_p.string(), img);
+    if (png_err.empty())
+    {
+        save_rgb_image(png_err, tmp_p.string(), img);
+        if (png_err.empty())
+            std::filesystem::rename(tmp_p, latest_p, ec);
+        std::cerr << "[PREVIEW] step=" << step_idx << "/" << total_steps << " path=" << step_p.string() << "\n";
+    }
 }
 
 ncnn::Mat unpack_normalized_latents(const ncnn::Mat& packed, int packed_offset, int height, int width)
@@ -957,6 +1055,17 @@ static void run_image_pipeline(
                 return;
         }
 #endif
+        std::string prev_dir = request.preview_dir;
+        if (prev_dir.empty())
+        {
+            if (const char* env = std::getenv("H3IMAGE_PREVIEW_DIR"); env && env[0])
+                prev_dir = env;
+            else if (const char* env2 = std::getenv("NCNN_PREVIEW_DIR"); env2 && env2[0])
+                prev_dir = env2;
+        }
+        ncnn::Mat prev_sample;
+        if (!prev_dir.empty())
+            prev_sample = packed_images.clone();
         for (int step = start_step; step < scheduler.step_count(); step++)
         {
             const float time = scheduler.timestep(error, step);
@@ -1010,6 +1119,45 @@ static void run_image_pipeline(
             if (request.batch > 1)
                 std::cerr << " of image " << (batch_index + 1) << "/" << request.batch;
             std::cerr << " done\n";
+
+            if (!prev_dir.empty())
+            {
+                ncnn::Mat cur;
+#if NCNN_VULKAN
+                if (device_sampler)
+                {
+                    std::string dl_err;
+                    cur = device_sampler->download(dl_err, device_images);
+                }
+                else
+#endif
+                {
+                    cur = transformer_input.images.clone();
+                }
+                if (!cur.empty() && !prev_sample.empty() && cur.h == prev_sample.h && cur.w == prev_sample.w)
+                {
+                    std::string sig_err;
+                    const float s0 = scheduler.raw_sigma(sig_err, step);
+                    const float s1 = (step + 1 < scheduler.step_count()) ? scheduler.raw_sigma(sig_err, step + 1) : 0.f;
+                    const float ds = s0 - s1;
+                    ncnn::Mat x0_hat = cur.clone();
+                    if (sig_err.empty() && ds > 1e-5f && s1 > 1e-5f)
+                    {
+                        const float k = s0 / ds;
+                        for (int r = reference_rows; r < cur.h; r++)
+                        {
+                            const float* p0 = prev_sample.row(r);
+                            const float* p1 = cur.row(r);
+                            float* dst = x0_hat.row(r);
+                            for (int c = 0; c < cur.w; c++)
+                                dst[c] = p0[c] + k * (p1[c] - p0[c]);
+                        }
+                    }
+                    write_image_preview(prev_dir, step + 1, scheduler.step_count(), x0_hat, reference_rows,
+                        target_latent_h, target_latent_w);
+                    prev_sample = std::move(cur);
+                }
+            }
         }
 
 #if NCNN_VULKAN

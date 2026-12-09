@@ -27,6 +27,8 @@ struct GenerateRequest
     int draft_steps = 0;
     // Optional converted H3 3D latent upscaler directory (used for stage 1->2 transition).
     std::string latent_upscaler;
+    // Optional directory for <2ms 0-VAE live DiT preview PNGs (also reads H3IMAGE_PREVIEW_DIR env).
+    std::string preview_dir;
 };
 struct GenerateTimings
 {

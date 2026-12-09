@@ -40,6 +40,7 @@ static void print_usage()
     fprintf(stdout, "  --draft-scale ratio  two-stage coarse-to-fine draft scale (e.g. 0.6; 0=disabled)\n");
     fprintf(stdout, "  --draft-steps count  draft steps at low resolution before full-res refine (0=auto)\n");
     fprintf(stdout, "  --latent-upscaler d  H3 3D latent upscaler dir (upscaler_in/out.ncnn) for stage 1->2\n");
+    fprintf(stdout, "  --preview-dir dir    save <2ms 0-VAE live DiT preview PNGs after each step\n");
     fprintf(stdout, "  -n negative-prompt   unsupported by the guidance-distilled H3 checkpoint\n");
     fprintf(stdout, "  -w guidance-scale    H3 has baked-in guidance (must be 1)\n");
 }
@@ -193,6 +194,17 @@ static int run_main(std::string& error, int argc, char** argv)
                     return 1;
                 }
                 request.latent_upscaler = equal == std::string::npos ? argv[++i] : arg.substr(equal + 1);
+                continue;
+            }
+            if (arg == "--preview-dir" || arg.find("--preview-dir=") == 0)
+            {
+                const auto equal = arg.find('=');
+                if (equal == std::string::npos && i + 1 >= argc)
+                {
+                    error = "missing value for --preview-dir";
+                    return 1;
+                }
+                request.preview_dir = equal == std::string::npos ? argv[++i] : arg.substr(equal + 1);
                 continue;
             }
             if (arg.size() < 2 || arg[0] != '-' || arg[1] == '-')

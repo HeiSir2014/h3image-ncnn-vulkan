@@ -276,7 +276,8 @@ void H3ModelSet::lock_latent_storage(bool spilled)
 }
 bool H3ModelSet::bf16(Component component) const
 {
-    return component == Component::Text || component == Component::Transformer;
+    return component == Component::Text || component == Component::Transformer
+        || component == Component::VAEDecoder;
 }
 std::string H3ModelSet::model_prefix(Component component) const
 {

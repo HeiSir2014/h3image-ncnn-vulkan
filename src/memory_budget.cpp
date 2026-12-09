@@ -71,9 +71,10 @@ struct Resources
 };
 AllocationLayout layout_for(const Workload& w, size_t index, bool gpu)
 {
-    auto layout = w.allocation_layouts[index == 0 || index == 4 ? 1 : 0];
+    const bool use_bf16 = index == 0 || index == 3 || index == 4;
+    auto layout = w.allocation_layouts[use_bf16 ? 1 : 0];
     layout.gpu = gpu;
-    layout.bf16 = index == 0 || index == 4;
+    layout.bf16 = use_bf16;
     layout.cpu_threads = static_cast<uint32_t>(w.cpu_threads);
     return layout;
 }
