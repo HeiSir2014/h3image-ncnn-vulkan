@@ -778,9 +778,16 @@ uint64_t available_in_memory_limit(uint64_t available, uint64_t limit, uint64_t 
 }
 MemoryBudgets select_memory_budgets(const MemorySnapshot& available, uint64_t ram, uint64_t vram, bool gpu)
 {
-    const auto automatic = [](uint64_t bytes) { return bytes - std::min(bytes / 20, 300 * MiB); };
-    MemoryBudgets result { ram ? std::min(ram, available.ram_available) : automatic(available.ram_available),
-        gpu ? (vram ? std::min(vram, available.vram_available) : automatic(available.vram_available)) : 0,
+    const auto automatic_ram = [](uint64_t bytes) { return bytes - std::min(bytes / 20, 300 * MiB); };
+#if defined(_WIN32)
+    // Windows WDDM desktop/driver overhead can fluctuate by 500-800 MiB; leave enough
+    // VRAM headroom so large multi-ref graphs page weights cleanly instead of thrashing.
+    const auto automatic_vram = [](uint64_t bytes) { return bytes - std::min(bytes / 12, 768 * MiB); };
+#else
+    const auto automatic_vram = automatic_ram;
+#endif
+    MemoryBudgets result { ram ? std::min(ram, available.ram_available) : automatic_ram(available.ram_available),
+        gpu ? (vram ? std::min(vram, available.vram_available) : automatic_vram(available.vram_available)) : 0,
         available.shared_heap };
     result.host_visible = available.host_visible_available;
     if (result.shared_heap)

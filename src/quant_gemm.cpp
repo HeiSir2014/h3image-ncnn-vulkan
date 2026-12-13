@@ -3182,6 +3182,31 @@ int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, nc
         }
     }
 
+    const auto maybe_flush_for_tdr = [&](int rows) -> int {
+#if defined(_WIN32)
+        // Windows WDDM enforces a 2s GPU TDR timeout per submission. Long-sequence
+        // DiT graphs (e.g. multi-reference 1920x1088 edit with >12k tokens) pack
+        // dozens of heavy CoopMat QuantGemm + O(N^2) SDPA layers before ncnn's
+        // workgroup-count threshold flushes, triggering VK_ERROR_DEVICE_LOST (-4).
+        if (rows >= 4096)
+        {
+            thread_local uint64_t acc_macs = 0;
+            acc_macs += static_cast<uint64_t>(rows) * static_cast<uint64_t>(N_) * static_cast<uint64_t>(K_);
+            if (acc_macs >= 120000000000ULL)
+            {
+                acc_macs = 0;
+                const int sret = cmd.submit_and_wait();
+                if (sret != 0)
+                    return sret;
+                cmd.reset();
+            }
+        }
+#else
+        (void)rows;
+#endif
+        return 0;
+    };
+
     if (use_w8a8_int8_ || use_w4a8_int8_)
     {
         const ncnn::Pipeline* qpipe = (elempack == 4) ? pipeline_quant_act_pack4_ : pipeline_quant_act_;
@@ -3231,7 +3256,7 @@ int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, nc
         dispatcher.h = (M + 63) / 64;
         dispatcher.c = 1;
         cmd.record_pipeline(pipe, bindings, constants, dispatcher);
-        return 0;
+        return maybe_flush_for_tdr(M);
     }
 
     if (qtype_ == kQTypeQ4_SQ || qtype_ == kQTypeQ8_SQ)
@@ -3264,7 +3289,7 @@ int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, nc
         dispatcher.h = ((M + 63) / 64) * 16;
         dispatcher.c = 1;
         cmd.record_pipeline(pipe, bindings, constants, dispatcher);
-        return 0;
+        return maybe_flush_for_tdr(M);
     }
 
     std::vector<ncnn::VkMat> bindings(4);
@@ -3313,7 +3338,7 @@ int QuantGemm::forward(const ncnn::VkMat& bottom_blob, ncnn::VkMat& top_blob, nc
     }
 
     cmd.record_pipeline(pipe, bindings, constants, dispatcher);
-    return 0;
+    return maybe_flush_for_tdr(M);
 }
 
 #endif // NCNN_VULKAN
